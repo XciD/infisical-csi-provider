@@ -1,13 +1,21 @@
 package provider
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	infisical "github.com/infisical/go-sdk"
 	"github.com/infisical/go-sdk/packages/models"
 	"github.com/infisical/infisical-csi-provider/internal/config"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/secrets-store-csi-driver/pkg/util/fileutil"
+	pb "sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
 )
 
 // fakeSecrets serves a fixed folder layout and counts what was asked of it.
@@ -153,5 +161,237 @@ func TestListErrorFailsTheMount(t *testing.T) {
 		config.Secret{FileName: "A", SecretKey: "A", SecretPath: "/"},
 	)); err == nil {
 		t.Fatal("expected the List error to fail the mount")
+	}
+}
+
+func paths(resp *pb.MountResponse) []string {
+	names := make([]string, 0, len(resp.Files))
+	for _, f := range resp.Files {
+		names = append(names, f.Path)
+	}
+	return names
+}
+
+func TestFolderEntryMountsEveryKey(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/app": {secret("A"), secret("B")}}}
+
+	resp, err := secretsResponse(client, configWith(config.Secret{SecretPath: "/app"}))
+	if err != nil {
+		t.Fatalf("secretsResponse: %v", err)
+	}
+
+	if got := strings.Join(paths(resp), ","); got != "A,B" {
+		t.Errorf("files = %s, want A,B", got)
+	}
+	if got := string(resp.Files[1].Contents); got != "value-B" {
+		t.Errorf("B = %q, want %q", got, "value-B")
+	}
+	if len(resp.ObjectVersion) != 2 || resp.ObjectVersion[0].Id != "A" {
+		t.Errorf("unexpected object versions: %v", resp.ObjectVersion)
+	}
+}
+
+func TestFolderEntryFiltersByPrefix(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{
+		"/": {secret("CDN_A"), secret("OTHER"), secret("CDN_B")},
+	}}
+
+	resp, err := secretsResponse(client, configWith(config.Secret{SecretPath: "/", SecretKeyPrefix: "CDN_"}))
+	if err != nil {
+		t.Fatalf("secretsResponse: %v", err)
+	}
+
+	if got := strings.Join(paths(resp), ","); got != "CDN_A,CDN_B" {
+		t.Errorf("files = %s, want CDN_A,CDN_B", got)
+	}
+}
+
+// An empty folder is not an error: runtime overrides may simply not exist yet.
+func TestEmptyFolderEntryMountsNothing(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{}}
+
+	resp, err := secretsResponse(client, configWith(config.Secret{SecretPath: "/overrides"}))
+	if err != nil {
+		t.Fatalf("secretsResponse: %v", err)
+	}
+	if len(resp.Files) != 0 {
+		t.Errorf("expected no files, got %v", paths(resp))
+	}
+}
+
+func TestFolderAndListedEntriesShareOneList(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A"), secret("B")}}}
+
+	resp, err := secretsResponse(client, configWith(
+		config.Secret{FileName: "renamed", SecretKey: "A", SecretPath: "/"},
+		config.Secret{SecretPath: "/", SecretKeyPrefix: "B"},
+	))
+	if err != nil {
+		t.Fatalf("secretsResponse: %v", err)
+	}
+
+	if len(client.calls) != 1 {
+		t.Errorf("expected 1 List call, got %d", len(client.calls))
+	}
+	if got := strings.Join(paths(resp), ","); got != "renamed,B" {
+		t.Errorf("files = %s, want renamed,B", got)
+	}
+}
+
+func TestFileNameCollisionsFailTheMount(t *testing.T) {
+	folders := map[string][]models.Secret{
+		"/a": {secret("TOKEN")},
+		"/b": {secret("TOKEN")},
+	}
+	cases := map[string][]config.Secret{
+		"two folders": {
+			{SecretPath: "/a"},
+			{SecretPath: "/b"},
+		},
+		"folder then listed": {
+			{SecretPath: "/a"},
+			{FileName: "TOKEN", SecretKey: "TOKEN", SecretPath: "/b"},
+		},
+		"listed then folder": {
+			{FileName: "TOKEN", SecretKey: "TOKEN", SecretPath: "/a"},
+			{SecretPath: "/b"},
+		},
+	}
+	for name, secrets := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := secretsResponse(&fakeSecrets{folders: folders}, configWith(secrets...))
+			if err == nil {
+				t.Fatal("expected a collision error")
+			}
+			for _, want := range []string{`"TOKEN"`, `"/a"`, `"/b"`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error should mention %s, got %q", want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestKeyNamedLikeTheMarkerFailsTheMount(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret(config.ClosedWindowMarker)}}}
+
+	if _, err := secretsResponse(client, configWith(config.Secret{SecretPath: "/"})); err == nil {
+		t.Fatal("expected the reserved marker name to fail the mount")
+	}
+}
+
+type fakePods struct{ startedAgo time.Duration }
+
+func (f fakePods) Get(_ context.Context, namespace, name, _ string) (*corev1.Pod, error) {
+	start := metav1.NewTime(time.Now().Add(-f.startedAgo))
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, CreationTimestamp: start},
+		Status:     corev1.PodStatus{StartTime: &start},
+	}, nil
+}
+
+func mount(t *testing.T, startedAgo time.Duration, client *fakeSecrets, secrets ...config.Secret) (*pb.MountResponse, bool) {
+	t.Helper()
+	loggedIn := false
+	p := &Provider{
+		pods: fakePods{startedAgo: startedAgo},
+		login: func(context.Context, config.Config) (infisical.SecretsInterface, error) {
+			loggedIn = true
+			return client, nil
+		},
+	}
+	cfg := configWith(secrets...)
+	cfg.Parameters.WindowDuration = 5 * time.Minute
+	resp, err := p.HandleMountRequest(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("HandleMountRequest: %v", err)
+	}
+	return resp, loggedIn
+}
+
+func TestOpenWindowServesSecrets(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A")}}}
+
+	resp, loggedIn := mount(t, time.Minute, client, config.Secret{SecretPath: "/"})
+
+	if !loggedIn {
+		t.Error("expected a login while the window is open")
+	}
+	if got := strings.Join(paths(resp), ","); got != "A" {
+		t.Errorf("files = %s, want A", got)
+	}
+}
+
+// The driver writes nothing for a response without files, which would leave the folder's files
+// readable after the window closed. Exactly one marker file makes it drop them.
+func TestClosedWindowFolderEntryServesOnlyTheMarker(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A")}}}
+
+	resp, loggedIn := mount(t, time.Hour, client, config.Secret{SecretPath: "/"})
+
+	if loggedIn || len(client.calls) != 0 {
+		t.Error("Infisical must not be called while the window is closed")
+	}
+	if len(resp.Files) != 1 || resp.Files[0].Path != config.ClosedWindowMarker || len(resp.Files[0].Contents) != 0 {
+		t.Fatalf("expected only an empty %s, got %v", config.ClosedWindowMarker, resp.Files)
+	}
+	if len(resp.ObjectVersion) != 1 || resp.ObjectVersion[0].Version != closedVersion {
+		t.Errorf("unexpected object versions: %v", resp.ObjectVersion)
+	}
+	// The driver runs this same check before writing, and would reject the whole response.
+	if err := fileutil.Validate(resp.Files); err != nil {
+		t.Errorf("the driver would reject the marker: %v", err)
+	}
+}
+
+func TestClosedWindowMixedEntriesServeEmptyFilesAndTheMarker(t *testing.T) {
+	resp, _ := mount(t, time.Hour, &fakeSecrets{},
+		config.Secret{FileName: "listed", SecretKey: "A", SecretPath: "/"},
+		config.Secret{SecretPath: "/overrides"},
+		config.Secret{SecretPath: "/more"},
+	)
+
+	if got := strings.Join(paths(resp), ","); got != "listed,"+config.ClosedWindowMarker {
+		t.Errorf("files = %s, want listed and one marker", got)
+	}
+	for _, f := range resp.Files {
+		if len(f.Contents) != 0 {
+			t.Errorf("%s should be empty, got %q", f.Path, f.Contents)
+		}
+	}
+}
+
+func TestClosedWindowListedEntriesServeNoMarker(t *testing.T) {
+	resp, _ := mount(t, time.Hour, &fakeSecrets{},
+		config.Secret{FileName: "a", SecretKey: "A", SecretPath: "/"},
+		config.Secret{FileName: "b", SecretKey: "B", SecretPath: "/"},
+	)
+
+	if got := strings.Join(paths(resp), ","); got != "a,b" {
+		t.Errorf("files = %s, want a,b", got)
+	}
+}
+
+// Runs the driver's own writer over an open then a closed response, as rotation would.
+func TestDriverDropsFolderFilesWhenTheWindowCloses(t *testing.T) {
+	dir := t.TempDir()
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A"), secret("B")}}}
+
+	open, _ := mount(t, time.Minute, client, config.Secret{SecretPath: "/"})
+	if err := fileutil.WritePayloads(dir, open.Files); err != nil {
+		t.Fatalf("writing the open response: %v", err)
+	}
+	closed, _ := mount(t, time.Hour, client, config.Secret{SecretPath: "/"})
+	if err := fileutil.WritePayloads(dir, closed.Files); err != nil {
+		t.Fatalf("writing the closed response: %v", err)
+	}
+
+	for _, gone := range []string{"A", "B"} {
+		if _, err := os.Lstat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Errorf("%s should have been removed, got %v", gone, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, config.ClosedWindowMarker)); err != nil {
+		t.Errorf("marker missing: %v", err)
 	}
 }

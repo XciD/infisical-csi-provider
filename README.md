@@ -30,6 +30,28 @@ kubectl apply -f deployment/infisical-csi-provider.deployment.yaml
 ## Usage
 For guidance, refer to the official documentation [here](https://infisical.com/docs/integrations/platforms/kubernetes-csi).
 
+## Mounting every key under a path
+
+An entry of `secrets` that leaves out `secretKey` is a folder entry: it mounts every key under
+`secretPath`, each as a file named after the key. `secretKeyPrefix` restricts it to the keys starting
+with that prefix. Folder and named entries mix freely, and every distinct path is listed once per mount.
+
+```yaml
+  parameters:
+    secrets: |
+      - fileName: "db-password"      # one named key, as before
+        secretPath: "/"
+        secretKey: "DB_PASSWORD"
+      - secretPath: "/cdn"           # every key under /cdn
+      - secretPath: "/overrides"     # only the keys under /overrides that start with CDN_
+        secretKeyPrefix: "CDN_"
+```
+
+- A folder entry takes no `fileName`, and `secretKeyPrefix` is rejected on an entry with a `secretKey`.
+- Two entries that would write the same file fail the mount with an error naming both secrets, rather
+  than one value silently winning. That includes a key appearing under two folder entries.
+- The file name `.infisical-read-window-closed` is reserved, see below.
+
 ## Bounding how long secrets stay readable
 
 By default a mounted secret stays readable for the pod's whole life, which hands the same access to
@@ -46,6 +68,12 @@ secret never leaves the platform, rather than being fetched and then withheld. T
 whatever payload the provider returns, which is what blanks the file. When a container restarts, the
 window reopens, because a restarted container gets a fresh start time and needs its secrets again,
 and the kubelet replays nothing on its behalf.
+
+Folder entries cannot be expanded without calling Infisical, so while the window is closed their files
+are not served at all. The response carries a single empty `.infisical-read-window-closed` file
+instead, alongside the empty files of any named entries: the driver writes nothing for a response with
+no files, which would leave the old ones readable, and with the marker it removes every file the
+response does not name. Applications reading the mount should ignore that file.
 
 The window is evaluated from the pod's own status in the API server, which the pod cannot forge, so the
 provider needs to read pods. Set `readWindow.enabled=true` on the chart to grant that and to scope the

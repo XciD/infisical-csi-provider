@@ -58,11 +58,25 @@ type Parameters struct {
 	WindowDuration time.Duration
 }
 
+// Secret is one entry of the secrets parameter. With a SecretKey it mounts that key as FileName. Without
+// one it is a folder entry: every key under SecretPath that starts with SecretKeyPrefix is mounted, each
+// under its own key name, so keys nobody listed in advance are picked up too.
 type Secret struct {
-	FileName   string `yaml:"fileName"`
-	SecretPath string `yaml:"secretPath"`
-	SecretKey  string `yaml:"secretKey"`
+	FileName        string `yaml:"fileName"`
+	SecretPath      string `yaml:"secretPath"`
+	SecretKey       string `yaml:"secretKey"`
+	SecretKeyPrefix string `yaml:"secretKeyPrefix"`
 }
+
+func (s Secret) IsFolder() bool {
+	return s.SecretKey == ""
+}
+
+// ClosedWindowMarker is the one file served for a volume with folder entries while its read window is
+// closed. The driver writes nothing when a response has no files, which would leave the previous
+// secrets readable, so the marker is what lets it drop them. Readers of the mount should ignore it. The
+// single leading dot passes the driver's path validation, which only reserves names starting with "..".
+const ClosedWindowMarker = ".infisical-read-window-closed"
 
 func createJWTTokenWithDefaultAudience(ctx context.Context, parameters Parameters) (string, error) {
 	config, err := rest.InClusterConfig()
@@ -214,6 +228,31 @@ func (cfg *Config) Validate() error {
 
 	if len(cfg.Parameters.Secrets) == 0 {
 		return fmt.Errorf("must have at least one secret")
+	}
+
+	fileNames := make(map[string]bool, len(cfg.Parameters.Secrets))
+	for _, secret := range cfg.Parameters.Secrets {
+		if secret.IsFolder() {
+			if secret.FileName != "" {
+				return fmt.Errorf("secret entry for path %q has a fileName but no secretKey: "+
+					"a folder entry names each file after its key", secret.SecretPath)
+			}
+			continue
+		}
+		if secret.SecretKeyPrefix != "" {
+			return fmt.Errorf("secret %q sets secretKeyPrefix, which only applies to entries without a secretKey",
+				secret.SecretKey)
+		}
+		if secret.FileName == "" {
+			return fmt.Errorf("secret %q must have a fileName", secret.SecretKey)
+		}
+		if secret.FileName == ClosedWindowMarker {
+			return fmt.Errorf("file name %q is reserved", ClosedWindowMarker)
+		}
+		if fileNames[secret.FileName] {
+			return fmt.Errorf("file name %q is used by more than one secret", secret.FileName)
+		}
+		fileNames[secret.FileName] = true
 	}
 
 	return nil
