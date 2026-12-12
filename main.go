@@ -16,6 +16,7 @@ import (
 	"github.com/infisical/infisical-csi-provider/internal/kube"
 	"github.com/infisical/infisical-csi-provider/internal/server"
 	"github.com/infisical/infisical-csi-provider/internal/version"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -25,7 +26,7 @@ import (
 var (
 	hostUrl    = flag.String("host-url", "https://app.infisical.com", "infisical instance URL")
 	endpoint   = flag.String("endpoint", "/tmp/infisical.socket", "Path to socket on which to listen for driver gRPC calls.")
-	healthPort = flag.String("health-port", "8080", "Port for HTTP health check.")
+	healthPort = flag.String("health-port", "8080", "Port for HTTP health check and Prometheus metrics.")
 )
 
 // ListenAndServe accepts incoming connections on a Unix socket. It is a blocking method.
@@ -88,6 +89,7 @@ func startHealthCheck() chan error {
 	mux.HandleFunc("/health/ready", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.Handle("/metrics", promhttp.Handler())
 
 	log.Printf("Initializing health check %+v", *healthPort)
 

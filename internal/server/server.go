@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/infisical/infisical-csi-provider/internal/config"
+	"github.com/infisical/infisical-csi-provider/internal/metrics"
 	"github.com/infisical/infisical-csi-provider/internal/provider"
 	"github.com/infisical/infisical-csi-provider/internal/version"
 	"github.com/infisical/infisical-csi-provider/internal/window"
@@ -30,6 +32,15 @@ func (s *Server) Version(context.Context, *pb.VersionRequest) (*pb.VersionRespon
 }
 
 func (s *Server) Mount(ctx context.Context, req *pb.MountRequest) (*pb.MountResponse, error) {
+	resp, err := s.mount(ctx, req)
+	if err != nil {
+		namespace, pod := podOf(req.Attributes)
+		metrics.MountErrors.WithLabelValues(namespace, pod).Inc()
+	}
+	return resp, err
+}
+
+func (s *Server) mount(ctx context.Context, req *pb.MountRequest) (*pb.MountResponse, error) {
 	cfg, err := config.Parse(ctx, req.Attributes, req.TargetPath, req.Permission, s.HostUrl)
 	if err != nil {
 		return nil, err
@@ -41,4 +52,12 @@ func (s *Server) Mount(ctx context.Context, req *pb.MountRequest) (*pb.MountResp
 		return nil, fmt.Errorf("error making mount request: %w", err)
 	}
 	return resp, nil
+}
+
+// podOf reads the pod from the raw attributes rather than a parsed config, so a mount that failed to
+// parse is still attributed to its pod.
+func podOf(attributes string) (namespace, name string) {
+	var params map[string]string
+	_ = json.Unmarshal([]byte(attributes), &params)
+	return params["csi.storage.k8s.io/pod.namespace"], params["csi.storage.k8s.io/pod.name"]
 }

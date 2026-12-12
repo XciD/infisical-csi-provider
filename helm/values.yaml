@@ -81,6 +81,16 @@ tolerations: [] # Pod tolerations for node taints
 readWindow:
   enabled: false
 
+# Prometheus metrics, among them infisical_csi_provider_mount_errors_total per namespace and pod, are
+# served on /metrics of the health port. A failed mount leaves the previous files in place, so a read
+# window that should have closed stays open until a mount succeeds: alert on that counter rising.
+# The PodMonitor needs the Prometheus Operator CRDs.
+metrics:
+  podMonitor:
+    enabled: false
+    labels: {} # Labels your Prometheus selects PodMonitors by
+    interval: 60s
+
 # Annotations on the provider's ServiceAccount. With authMethod "aws", this is where an IRSA role goes,
 # which is narrower than relying on the node instance profile.
 #   eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>

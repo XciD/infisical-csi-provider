@@ -132,6 +132,13 @@ unusable. AWS auth has no such requirement, since nothing has to reach back into
 
 Omitting `authMethod`, or setting it to `kubernetes`, keeps the previous behaviour.
 
+## Metrics
+
+Prometheus metrics are served on `/metrics` of the health port (`-health-port`, 8080 by default).
+`infisical_csi_provider_mount_errors_total{namespace, pod}` counts failed mounts. A failed mount leaves
+the previously written files in place, so a read window that should have closed stays open until a
+mount succeeds again. The chart creates a PodMonitor with `metrics.podMonitor.enabled=true`.
+
 ## Troubleshooting
 
 To troubleshoot issues with the Infisical CSI provider, refer to the logs of the Infisical CSI provider running on the same node as your pod.

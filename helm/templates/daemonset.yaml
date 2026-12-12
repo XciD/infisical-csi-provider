@@ -40,6 +40,9 @@ spec:
             {{- with .Values.args }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          ports:
+            - name: metrics
+              containerPort: 8080
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
 {{- if .Values.readWindow.enabled }}
