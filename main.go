@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/infisical/infisical-csi-provider/internal/kube"
+	"github.com/infisical/infisical-csi-provider/internal/provider"
 	"github.com/infisical/infisical-csi-provider/internal/server"
 	"github.com/infisical/infisical-csi-provider/internal/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"google.golang.org/grpc"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	pb "sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
@@ -27,6 +29,8 @@ var (
 	hostUrl    = flag.String("host-url", "https://app.infisical.com", "infisical instance URL")
 	endpoint   = flag.String("endpoint", "/tmp/infisical.socket", "Path to socket on which to listen for driver gRPC calls.")
 	healthPort = flag.String("health-port", "8080", "Port for HTTP health check and Prometheus metrics.")
+	listingTTL = flag.Duration("change-check-cache-ttl", 30*time.Second,
+		"How long a listing is reused by change checks of classes with a reopenDuration. Zero disables the cache.")
 )
 
 // ListenAndServe accepts incoming connections on a Unix socket. It is a blocking method.
@@ -50,18 +54,29 @@ func listenAndServe(gs *grpc.Server) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	clientset, err := inClusterClientset()
+	restConfig, err := rest.InClusterConfig()
+	if err != nil {
+		return fmt.Errorf("failed to create in-cluster config: %w", err)
+	}
+	clientset, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		return fmt.Errorf("failed to create Kubernetes client: %w", err)
+	}
+	dynamicClient, err := dynamic.NewForConfig(restConfig)
 	if err != nil {
 		return fmt.Errorf("failed to create Kubernetes client: %w", err)
 	}
 
 	// NODE_NAME scopes the pod watch to this node. Without it the informer caches every pod in the
 	// cluster, which a DaemonSet has no reason to do.
-	pods := kube.NewPods(ctx, clientset, os.Getenv("NODE_NAME"))
+	nodeName := os.Getenv("NODE_NAME")
+	pods := kube.NewPods(ctx, clientset, nodeName)
 
 	s := &server.Server{
-		HostUrl: *hostUrl,
-		Pods:    pods,
+		HostUrl:  *hostUrl,
+		Pods:     pods,
+		Versions: kube.NewObjectVersions(ctx, dynamicClient, nodeName),
+		Listings: provider.NewListingCache(*listingTTL),
 	}
 
 	pb.RegisterCSIDriverProviderServer(gs, s)
@@ -157,13 +172,4 @@ func main() {
 		log.Printf("error running provider: %+v", err)
 		os.Exit(1)
 	}
-}
-
-// inClusterClientset builds the Kubernetes client used to evaluate read windows from pod status.
-func inClusterClientset() (kubernetes.Interface, error) {
-	config, err := rest.InClusterConfig()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create in-cluster config: %w", err)
-	}
-	return kubernetes.NewForConfig(config)
 }
