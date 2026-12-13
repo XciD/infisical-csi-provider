@@ -72,6 +72,31 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseReopenDuration(t *testing.T) {
+	cfg, err := parse(t, map[string]string{
+		"windowDuration":      "5m",
+		"reopenDuration":      "2m",
+		"secretProviderClass": "a-class",
+	})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Parameters.ReopenDuration != 2*time.Minute {
+		t.Errorf("ReopenDuration = %v, want 2m", cfg.Parameters.ReopenDuration)
+	}
+	if cfg.Parameters.SecretProviderClass != "a-class" {
+		t.Errorf("SecretProviderClass = %q, want a-class", cfg.Parameters.SecretProviderClass)
+	}
+
+	cfg, err = parse(t, map[string]string{"windowDuration": "5m"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Parameters.ReopenDuration != 0 {
+		t.Errorf("ReopenDuration = %v without the parameter, want 0", cfg.Parameters.ReopenDuration)
+	}
+}
+
 func TestParseFolderEntries(t *testing.T) {
 	cfg, err := parse(t, map[string]string{"secrets": `
 - fileName: db-password
@@ -127,6 +152,10 @@ func TestParseRejects(t *testing.T) {
 		"unknown auth method":  {map[string]string{"authMethod": "gcp"}, "auth method"},
 		"bad window":           {map[string]string{"windowDuration": "soon"}, "windowDuration"},
 		"negative window":      {map[string]string{"windowDuration": "-1m"}, "positive"},
+		"bad reopen":           {map[string]string{"windowDuration": "5m", "reopenDuration": "soon"}, "reopenDuration"},
+		"zero reopen":          {map[string]string{"windowDuration": "5m", "reopenDuration": "0s"}, "positive"},
+		"negative reopen":      {map[string]string{"windowDuration": "5m", "reopenDuration": "-1m"}, "positive"},
+		"reopen, no window":    {map[string]string{"reopenDuration": "2m"}, "requires windowDuration"},
 		"missing identity":     {map[string]string{"identityId": ""}, "identity id"},
 		"missing project":      {map[string]string{"projectId": ""}, "project id"},
 		"missing environment":  {map[string]string{"envSlug": ""}, "env slug"},

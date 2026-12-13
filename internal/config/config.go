@@ -32,6 +32,10 @@ type Config struct {
 	// carries no volume field, and the driver itself parses the path the same way to correlate a target
 	// path with a pod volume.
 	VolumeName string
+	// CurrentObjectVersions are the object versions the driver sent with the request: the ones returned
+	// on the previous mount of this volume. Only the driver's rotation reconciler sends them; a kubelet
+	// republish sends none.
+	CurrentObjectVersions map[string]string
 }
 
 type PodInfo struct {
@@ -56,6 +60,13 @@ type Parameters struct {
 	// WindowDuration bounds how long after its containers start a pod is served its secrets. Zero, the
 	// default, serves them for the pod's whole life, which is the historical behaviour.
 	WindowDuration time.Duration
+	// ReopenDuration, when set, lets a closed window reopen for this long whenever a mounted secret
+	// changes in Infisical, so applications that reload at runtime see the new value. Zero, the default,
+	// keeps a closed window closed until a consuming container restarts.
+	ReopenDuration time.Duration
+	// SecretProviderClass names the class this mount uses, as the driver passes it in the volume
+	// attributes. With PodInfo it identifies the driver's record of what was last mounted.
+	SecretProviderClass string
 }
 
 // Secret is one entry of the secrets parameter. With a SecretKey it mounts that key as FileName. Without
@@ -153,6 +164,20 @@ func parseParameters(ctx context.Context, parametersStr string) (Parameters, err
 		}
 	}
 
+	if raw := params["reopenDuration"]; raw != "" {
+		parameters.ReopenDuration, err = time.ParseDuration(raw)
+		if err != nil {
+			return Parameters{}, fmt.Errorf("invalid reopenDuration %q: %w", raw, err)
+		}
+		if parameters.ReopenDuration <= 0 {
+			return Parameters{}, fmt.Errorf("reopenDuration must be positive, got %q", raw)
+		}
+		if parameters.WindowDuration == 0 {
+			return Parameters{}, fmt.Errorf("reopenDuration requires windowDuration: without a window nothing closes")
+		}
+	}
+
+	parameters.SecretProviderClass = params["secretProviderClass"]
 	parameters.PodInfo.Name = params["csi.storage.k8s.io/pod.name"]
 	parameters.PodInfo.UID = types.UID(params["csi.storage.k8s.io/pod.uid"])
 	parameters.PodInfo.Namespace = params["csi.storage.k8s.io/pod.namespace"]
