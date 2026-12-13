@@ -77,12 +77,16 @@ podLabels: {} # Additional labels for pods
 tolerations: [] # Pod tolerations for node taints
 
 # Bounding how long mounted secrets stay readable. Enabling this grants the provider read access to
-# pods, which is how it tells whether a pod has just started, so it is off unless asked for.
+# pods, which is how it tells whether a pod has just started, so it is off unless asked for. It also
+# grants read access to the driver's SecretProviderClassPodStatus objects, which classes with a
+# reopenDuration need to tell whether a pod's secrets changed since they were mounted. Change checks
+# reuse a listing for 30s; pass -change-check-cache-ttl in args to tune that.
 readWindow:
   enabled: false
 
 # Prometheus metrics, among them infisical_csi_provider_mount_errors_total per namespace and pod, are
-# served on /metrics of the health port. A failed mount leaves the previous files in place, so a read
+# served on /metrics of the health port. infisical_csi_provider_reopened_windows_total and
+# infisical_csi_provider_change_check_errors_total count reopens and failed change checks. A failed mount leaves the previous files in place, so a read
 # window that should have closed stays open until a mount succeeds: alert on that counter rising.
 # The PodMonitor needs the Prometheus Operator CRDs.
 metrics:

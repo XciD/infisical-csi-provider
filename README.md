@@ -102,6 +102,61 @@ Things this needs to work, and things it does not do:
 
 Leaving `windowDuration` unset keeps the previous behaviour.
 
+## Reloading changed secrets
+
+A closed window normally stays closed until a consuming container restarts, so a secret changed in
+Infisical never reaches a running pod. Applications that can reload a secret at runtime can opt into
+seeing the new value by setting `reopenDuration` alongside `windowDuration`:
+
+```yaml
+  parameters:
+    windowDuration: "5m"
+    reopenDuration: "2m"
+```
+
+| Parameter        | Default | Meaning                                                                                                   |
+|------------------|---------|-----------------------------------------------------------------------------------------------------------|
+| `windowDuration` | unset   | How long after its consuming containers start a pod is served its secrets. Unset serves them for its life. |
+| `reopenDuration` | unset   | How long a closed window reopens after a mounted secret changes. Requires `windowDuration`. Unset never reopens. |
+
+While the window is closed, every republish asks Infisical for the current state of the configured
+entries and compares it with what the pod last received. The comparison uses Infisical's own metadata,
+the secret's id and version number, never the value; for a folder entry that is the set of keys and
+each key's version, so adding or removing a key counts as a change. When something differs, the
+secrets are served again, the `.infisical-read-window-closed` marker disappears, and after
+`reopenDuration` the window closes as before. A change made during a reopen restarts it, so the latest
+value always gets the full duration. A container restart still opens the normal start window and
+clears any reopen in progress.
+
+What a pod last received is not kept by the provider, which holds no per-pod state. It is the list of
+object versions returned on the previous mount, which the driver records in the pod's
+SecretProviderClassPodStatus. The provider reads that record back (the chart grants this with
+`readWindow.enabled=true`), or uses the versions the driver sends with the request when it does.
+While closed, the response keeps reporting the delivered versions plus an `..infisical-reopened-at`
+entry holding when the current reopen started, so the state survives provider restarts.
+
+Weigh these before enabling it:
+
+- **Each change reopens the files on every pod mounting it**, for about `reopenDuration` rounded up to
+  the next republish. That is the same exposure as the start window, triggered by the change instead of
+  a restart.
+- **Whoever can write the secret in Infisical can trigger a reopen**, by saving it, even without
+  changing the value: any write bumps the version.
+- **A closed pod now costs one Infisical read per republish**, instead of none. A short-lived cache of
+  listings (30 s by default, `-change-check-cache-ttl`, `0` disables it) shares one read between the
+  pods of a node that use the same machine identity and, under Kubernetes auth, the same namespace,
+  service account and audience, since Infisical's answer can differ between those. The cache holds
+  ids, keys and version numbers only, never values.
+- **A failed check never fails the mount and never reopens.** The pod keeps its closed files and its
+  previous versions, so a change made during an outage is still picked up once Infisical answers. Failed
+  checks are counted in `infisical_csi_provider_change_check_errors_total`.
+- **Upgrading does not reopen anything.** Pods mounted by a provider without change checks, or before
+  their class set `reopenDuration`, carry versions that cannot be trusted as a baseline, so the current
+  state is adopted without reopening. A change made before that first check is not delivered until
+  the container restarts or the secret changes again.
+- If a pod mounts the same class in two volumes, the driver keeps one record for both, so the
+  provider cannot tell what each volume received and never reopens them.
+
 ## AWS authentication
 
 `authMethod: "aws"` logs in by signing an `sts:GetCallerIdentity` with the credentials the provider
@@ -137,7 +192,9 @@ Omitting `authMethod`, or setting it to `kubernetes`, keeps the previous behavio
 Prometheus metrics are served on `/metrics` of the health port (`-health-port`, 8080 by default).
 `infisical_csi_provider_mount_errors_total{namespace, pod}` counts failed mounts. A failed mount leaves
 the previously written files in place, so a read window that should have closed stays open until a
-mount succeeds again. The chart creates a PodMonitor with `metrics.podMonitor.enabled=true`.
+mount succeeds again. `infisical_csi_provider_reopened_windows_total{namespace, pod}` counts windows
+reopened because a mounted secret changed, and `infisical_csi_provider_change_check_errors_total{namespace, pod}`
+counts change checks that failed while a window was closed. The chart creates a PodMonitor with `metrics.podMonitor.enabled=true`.
 
 ## Troubleshooting
 

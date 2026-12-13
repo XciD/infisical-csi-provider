@@ -35,6 +35,12 @@ rules:
 - apiGroups: [""]
   resources: ["pods"]
   verbs: ["get", "list", "watch"]
+# Classes with a reopenDuration compare what Infisical holds with what a pod last received, which the
+# driver records, as object versions only, in a SecretProviderClassPodStatus. Watched per node by the
+# label the driver sets, on first use.
+- apiGroups: ["secrets-store.csi.x-k8s.io"]
+  resources: ["secretproviderclasspodstatuses"]
+  verbs: ["get", "list", "watch"]
 {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
