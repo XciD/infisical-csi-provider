@@ -139,3 +139,12 @@ func TestNoIdentifiableConsumerFallsBackToPodStart(t *testing.T) {
 		t.Fatal("expected the window to ride the pod start time when no consumer can be identified")
 	}
 }
+
+func TestAConsumerInBackOffDoesNotReopenTheWindow(t *testing.T) {
+	// Between a crash and its restart the consumer reports Waiting, with no start time of its own. The
+	// window then rides the pod's start and stays shut until the consumer is running again.
+	p := buildPod(1*time.Hour, container{name: "app", mounts: true, waiting: true})
+	if isOpen(t, p, time.Minute) {
+		t.Fatal("a consumer in back-off must not reopen the window")
+	}
+}

@@ -395,3 +395,88 @@ func TestDriverDropsFolderFilesWhenTheWindowCloses(t *testing.T) {
 		t.Errorf("marker missing: %v", err)
 	}
 }
+
+// A restart after the window reopens it: the driver's writer must then replace the marker with the
+// folder's files again.
+func TestDriverRefillsFolderFilesWhenTheWindowReopens(t *testing.T) {
+	dir := t.TempDir()
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A")}}}
+
+	closed, _ := mount(t, time.Hour, client, config.Secret{SecretPath: "/"})
+	if err := fileutil.WritePayloads(dir, closed.Files); err != nil {
+		t.Fatalf("writing the closed response: %v", err)
+	}
+	reopened, _ := mount(t, time.Second, client, config.Secret{SecretPath: "/"})
+	if err := fileutil.WritePayloads(dir, reopened.Files); err != nil {
+		t.Fatalf("writing the reopened response: %v", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(dir, config.ClosedWindowMarker)); !os.IsNotExist(err) {
+		t.Errorf("marker should have been removed, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "A")); err != nil || string(got) != "value-A" {
+		t.Errorf("A = %q, %v; want value-A", got, err)
+	}
+}
+
+type failingPods struct{}
+
+func (failingPods) Get(context.Context, string, string, string) (*corev1.Pod, error) {
+	return nil, fmt.Errorf("api server unreachable")
+}
+
+// Without a pod to judge the window by, serving secrets would hold it open and serving empty files
+// would blank a pod that may still be starting. The mount fails, and Infisical is not called.
+func TestWindowLookupFailureFailsTheMountWithoutCallingInfisical(t *testing.T) {
+	loggedIn := false
+	p := &Provider{
+		pods: failingPods{},
+		login: func(context.Context, config.Config) (infisical.SecretsInterface, error) {
+			loggedIn = true
+			return &fakeSecrets{}, nil
+		},
+	}
+	cfg := configWith(config.Secret{SecretPath: "/"})
+	cfg.Parameters.WindowDuration = time.Minute
+
+	if resp, err := p.HandleMountRequest(context.Background(), cfg); err == nil {
+		t.Fatalf("expected the mount to fail, got %v", resp)
+	}
+	if loggedIn {
+		t.Error("Infisical must not be called when the window cannot be evaluated")
+	}
+}
+
+// Classes without a window must not start depending on the API server.
+func TestNoWindowSkipsThePodLookup(t *testing.T) {
+	client := &fakeSecrets{folders: map[string][]models.Secret{"/": {secret("A")}}}
+	p := &Provider{
+		pods: failingPods{},
+		login: func(context.Context, config.Config) (infisical.SecretsInterface, error) {
+			return client, nil
+		},
+	}
+
+	resp, err := p.HandleMountRequest(context.Background(), configWith(config.Secret{SecretPath: "/"}))
+	if err != nil {
+		t.Fatalf("HandleMountRequest: %v", err)
+	}
+	if got := strings.Join(paths(resp), ","); got != "A" {
+		t.Errorf("files = %s, want A", got)
+	}
+}
+
+func TestLoginFailureFailsTheMount(t *testing.T) {
+	p := &Provider{
+		pods: fakePods{startedAgo: time.Second},
+		login: func(context.Context, config.Config) (infisical.SecretsInterface, error) {
+			return nil, fmt.Errorf("infisical is unreachable")
+		},
+	}
+	cfg := configWith(config.Secret{SecretPath: "/"})
+	cfg.Parameters.WindowDuration = time.Minute
+
+	if resp, err := p.HandleMountRequest(context.Background(), cfg); err == nil {
+		t.Fatalf("expected the mount to fail, got %v", resp)
+	}
+}
