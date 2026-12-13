@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	infisical "github.com/infisical/go-sdk"
 	"github.com/infisical/go-sdk/packages/models"
@@ -16,12 +17,18 @@ import (
 
 type Provider struct {
 	pods window.PodSource
+	// versions and listings are only consulted for classes with a reopenDuration. Either may be nil:
+	// without versions only the request's own versions are known, and without listings every change
+	// check goes to Infisical.
+	versions VersionSource
+	listings *ListingCache
+	now      func() time.Time
 	// login is swapped out in tests, so a mount can be exercised end to end without Infisical.
 	login func(ctx context.Context, cfg config.Config) (infisical.SecretsInterface, error)
 }
 
-func NewProvider(pods window.PodSource) *Provider {
-	return &Provider{pods: pods, login: login}
+func NewProvider(pods window.PodSource, versions VersionSource, listings *ListingCache) *Provider {
+	return &Provider{pods: pods, versions: versions, listings: listings, now: time.Now, login: login}
 }
 
 func (p *Provider) HandleMountRequest(ctx context.Context, cfg config.Config) (*pb.MountResponse, error) {
@@ -37,6 +44,9 @@ func (p *Provider) HandleMountRequest(ctx context.Context, cfg config.Config) (*
 		if err != nil {
 			return nil, err
 		}
+		if !open && cfg.Parameters.ReopenDuration > 0 {
+			return p.closedWindowResponse(ctx, cfg), nil
+		}
 		if !open {
 			log.Printf("read window closed for pod %s/%s, serving empty files",
 				cfg.Parameters.PodInfo.Namespace, cfg.Parameters.PodInfo.Name)
@@ -44,11 +54,42 @@ func (p *Provider) HandleMountRequest(ctx context.Context, cfg config.Config) (*
 		}
 	}
 
-	secrets, err := p.login(ctx, cfg)
+	resp, err := p.fetch(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return secretsResponse(secrets, cfg)
+	if cfg.Parameters.ReopenDuration > 0 {
+		// Marks the versions as a baseline later change checks can trust. See reopen.go.
+		resp.ObjectVersion = append(resp.ObjectVersion, reopenState(time.Time{}))
+	}
+	return resp, nil
+}
+
+// fetch logs in and resolves every configured secret, values included. For classes with a
+// reopenDuration the listings also refresh the change-check cache, so a check never compares what a
+// pod was just given against an older listing.
+func (p *Provider) fetch(ctx context.Context, cfg config.Config) (*pb.MountResponse, error) {
+	client, err := p.login(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	listed, err := listPaths(client, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Parameters.ReopenDuration > 0 && p.listings != nil {
+		for path, secrets := range listed {
+			p.listings.put(listingKeyFor(cfg, path), secrets)
+		}
+	}
+	resp, err := buildResponse(cfg, listed)
+	if err != nil {
+		return nil, err
+	}
+	for _, file := range resp.Files {
+		log.Printf("secret added to mount response, directory: %v, file: %v", cfg.TargetPath, file.Path)
+	}
+	return resp, nil
 }
 
 func login(ctx context.Context, cfg config.Config) (infisical.SecretsInterface, error) {
@@ -92,31 +133,61 @@ func login(ctx context.Context, cfg config.Config) (infisical.SecretsInterface, 
 // With rotation enabled the driver re-invokes the provider on every poll, so a mount that configures
 // many keys from one folder pays the per-key cost repeatedly, and once per pod.
 func secretsResponse(client infisical.SecretsInterface, cfg config.Config) (*pb.MountResponse, error) {
+	listed, err := listPaths(client, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return buildResponse(cfg, listed)
+}
+
+// listPaths lists every distinct secretPath of the configuration once.
+func listPaths(client infisical.SecretsInterface, cfg config.Config) (map[string][]models.Secret, error) {
 	listedByPath := make(map[string][]models.Secret)
-	byPath := make(map[string]map[string]models.Secret)
 	for _, secret := range cfg.Parameters.Secrets {
-		if _, done := byPath[secret.SecretPath]; done {
+		if _, done := listedByPath[secret.SecretPath]; done {
 			continue
 		}
-
-		// AttachToProcessEnv is left off: it would export every value into the provider's own
-		// environment, where it would outlive the mount.
-		listed, err := client.List(infisical.ListSecretsOptions{
-			ProjectID:      cfg.Parameters.ProjectId,
-			Environment:    cfg.Parameters.EnvSlug,
-			SecretPath:     secret.SecretPath,
-			IncludeImports: true,
-		})
+		listed, err := listPath(client, cfg, secret.SecretPath)
 		if err != nil {
 			return nil, err
 		}
+		listedByPath[secret.SecretPath] = listed
+	}
+	return listedByPath, nil
+}
 
+func listPath(client infisical.SecretsInterface, cfg config.Config, path string) ([]models.Secret, error) {
+	// AttachToProcessEnv is left off: it would export every value into the provider's own
+	// environment, where it would outlive the mount. ExpandSecretReferences is left off too, which is
+	// also what lets a secret's version stand for its value: an expanded reference could change
+	// without the referencing secret's version moving.
+	listed, err := client.List(infisical.ListSecretsOptions{
+		ProjectID:      cfg.Parameters.ProjectId,
+		Environment:    cfg.Parameters.EnvSlug,
+		SecretPath:     path,
+		IncludeImports: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// A nil listing would read as "not listed yet" to the loop above.
+	if listed == nil {
+		listed = []models.Secret{}
+	}
+	return listed, nil
+}
+
+// buildResponse turns the listings into files and object versions. Each version is a fingerprint of
+// the secret's Infisical metadata, never of its value: the driver stores versions in a
+// SecretProviderClassPodStatus, readable through the API server.
+func buildResponse(cfg config.Config, listedByPath map[string][]models.Secret) (*pb.MountResponse, error) {
+	byPath := make(map[string]map[string]models.Secret, len(listedByPath))
+	for path, listed := range listedByPath {
 		keys := make(map[string]models.Secret, len(listed))
 		for _, sec := range listed {
 			keys[sec.SecretKey] = sec
 		}
-		byPath[secret.SecretPath] = keys
-		listedByPath[secret.SecretPath] = listed
+		byPath[path] = keys
 	}
 
 	files := make([]*pb.File, 0, len(cfg.Parameters.Secrets))
@@ -134,11 +205,7 @@ func secretsResponse(client infisical.SecretsInterface, cfg config.Config) (*pb.
 		files = append(files, &pb.File{Path: fileName, Mode: int32(cfg.FilePermission), Contents: []byte(sec.SecretValue)})
 		// The path comes from the request: a listing does not carry one per secret. Same fields as
 		// before, so an upgrade does not look like a rotation to the driver.
-		ov = append(ov, &pb.ObjectVersion{
-			Id:      fileName,
-			Version: fmt.Sprintf("%s-%s-%s-%s", sec.ID, secretPath, sec.SecretKey, strconv.Itoa(sec.Version)),
-		})
-		log.Printf("secret added to mount response, directory: %v, file: %v", cfg.TargetPath, fileName)
+		ov = append(ov, &pb.ObjectVersion{Id: fileName, Version: fingerprint(secretPath, sec)})
 		return nil
 	}
 
@@ -169,6 +236,12 @@ func secretsResponse(client infisical.SecretsInterface, cfg config.Config) (*pb.
 	return &pb.MountResponse{ObjectVersion: ov, Files: files}, nil
 }
 
+// fingerprint identifies the revision of a secret from its id and version number, which Infisical
+// bumps on every write. The format predates change checks, so pods mounted before them compare equal.
+func fingerprint(secretPath string, sec models.Secret) string {
+	return fmt.Sprintf("%s-%s-%s-%s", sec.ID, secretPath, sec.SecretKey, strconv.Itoa(sec.Version))
+}
+
 // closedVersion is reported for every file while the window is shut. It is deliberately constant: the
 // driver writes back whatever payload we return regardless of the version, and reporting a stable one
 // keeps it from raising a rotation event and rewriting the pod status on every poll.
@@ -181,20 +254,27 @@ const closedVersion = "read-window-closed"
 // marker is added instead: it keeps the response from being empty, which the driver would ignore, and
 // the driver removes every previously written file the response does not name.
 func emptyResponse(cfg config.Config) *pb.MountResponse {
-	files := make([]*pb.File, 0, len(cfg.Parameters.Secrets)+1)
-	ov := make([]*pb.ObjectVersion, 0, len(cfg.Parameters.Secrets)+1)
-	marker := false
+	files, _ := closedFiles(cfg)
+	ov := make([]*pb.ObjectVersion, 0, len(files))
+	for _, f := range files {
+		ov = append(ov, &pb.ObjectVersion{Id: f.Path, Version: closedVersion})
+	}
+	return &pb.MountResponse{ObjectVersion: ov, Files: files}
+}
+
+// closedFiles returns the files served while the window is closed: every named entry empty, and the
+// marker when there is any folder entry, which marker reports.
+func closedFiles(cfg config.Config) (files []*pb.File, marker bool) {
+	files = make([]*pb.File, 0, len(cfg.Parameters.Secrets)+1)
 	for _, secret := range cfg.Parameters.Secrets {
 		if secret.IsFolder() {
 			marker = true
 			continue
 		}
 		files = append(files, &pb.File{Path: secret.FileName, Mode: int32(cfg.FilePermission), Contents: []byte{}})
-		ov = append(ov, &pb.ObjectVersion{Id: secret.FileName, Version: closedVersion})
 	}
 	if marker {
 		files = append(files, &pb.File{Path: config.ClosedWindowMarker, Mode: int32(cfg.FilePermission), Contents: []byte{}})
-		ov = append(ov, &pb.ObjectVersion{Id: config.ClosedWindowMarker, Version: closedVersion})
 	}
-	return &pb.MountResponse{ObjectVersion: ov, Files: files}
+	return files, marker
 }

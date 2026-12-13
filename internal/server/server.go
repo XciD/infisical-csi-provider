@@ -21,6 +21,11 @@ type Server struct {
 	// Pods reads pod status to evaluate the read window, from a watch rather than a request per
 	// mount: the rotation reconciler calls Mount for every pod on every poll.
 	Pods window.PodSource
+	// Versions reads the driver's record of what each mount last received, and Listings caches the
+	// listings change checks compare it with. Both only serve classes with a reopenDuration, and either
+	// may be nil.
+	Versions provider.VersionSource
+	Listings *provider.ListingCache
 }
 
 func (s *Server) Version(context.Context, *pb.VersionRequest) (*pb.VersionResponse, error) {
@@ -46,7 +51,14 @@ func (s *Server) mount(ctx context.Context, req *pb.MountRequest) (*pb.MountResp
 		return nil, err
 	}
 
-	provider := provider.NewProvider(s.Pods)
+	if len(req.CurrentObjectVersion) > 0 {
+		cfg.CurrentObjectVersions = make(map[string]string, len(req.CurrentObjectVersion))
+		for _, v := range req.CurrentObjectVersion {
+			cfg.CurrentObjectVersions[v.Id] = v.Version
+		}
+	}
+
+	provider := provider.NewProvider(s.Pods, s.Versions, s.Listings)
 	resp, err := provider.HandleMountRequest(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("error making mount request: %w", err)
